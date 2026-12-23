@@ -31,7 +31,7 @@ a{color:inherit;text-decoration:none}
 
 /* Stage & film */
 .stage{position:fixed;inset:0;overflow:hidden;background:var(--stage)}
-#plate,#film{
+#plate,#film,#film-video{
   position:absolute;left:50%;top:50%;
   width:calc(1600 * var(--s));height:calc(900 * var(--s));
   transform:translate(-50%,-50%);
@@ -39,8 +39,9 @@ a{color:inherit;text-decoration:none}
 #plate{
   background:url("https://images.higgs.ai/?default=1&output=webp&url=https%3A%2F%2Fd8j0ntlcm91z4.cloudfront.net%2Fuser_38xzZboKViGWJOttwIXH07lWA1P%2Fhf_20261216_073007_fd088ed5-20f7-442a-bb2f-c7918a9896ce.png&w=1920&q=85") center/cover no-repeat;
 }
-#film{opacity:0;transition:opacity .4s ease}
-#film.ready{opacity:1}
+#film,#film-video{opacity:0;transition:opacity .4s ease;pointer-events:none}
+#film-video{object-fit:cover}
+#film.ready,#film-video.ready{opacity:1}
 .vignette{
   position:absolute;inset:0;pointer-events:none;
   background:
@@ -598,6 +599,7 @@ footer.site-footer{
 
 <div class="stage">
   <div id="plate" aria-hidden="true"></div>
+  <video id="film-video" muted playsinline preload="auto" crossorigin="anonymous" aria-hidden="true"></video>
   <canvas id="film" width="1280" height="720" aria-hidden="true"></canvas>
   <div class="vignette" aria-hidden="true"></div>
 
@@ -1175,6 +1177,7 @@ footer.site-footer{
   }
 
   const plate = document.getElementById("plate");
+  const filmVideo = document.getElementById("film-video");
   const film = document.getElementById("film");
   const ctx = film.getContext("2d", { alpha: false });
   const scene = document.getElementById("scene");
@@ -1209,7 +1212,7 @@ footer.site-footer{
     scene.style.transform = `translate(${(-800 * S).toFixed(2)}px, ${(-450 * S).toFixed(2)}px) scale(${S.toFixed(5)})`;
   }
   layout();
-  addEventListener("resize", layout);
+  addEventListener("resize", () => { layout(); onScroll(); });
 
   const fx = (x, w, pad = 24) => Math.min(Math.max(x, VX0 + pad), VX0 + VW - w - pad);
 
@@ -1596,17 +1599,36 @@ footer.site-footer{
   addEventListener("scroll", onScroll, { passive: true });
   onScroll();
 
-  /* Frame-exact MP4Box + WebCodecs worker */
+  /* Frame-exact MP4Box + WebCodecs worker + universal <video> fallback */
   const frames = [];
   let nFrames = 0, fps = 25;
   const bitmaps = new Map();
   const decoding = new Set();
   let filmShown = false;
   let lastDrawKey = "";
+  let useVideoFallback = false;
 
   film.addEventListener("transitionend", () => {
     if (filmShown) plate.style.display = "none";
   });
+  filmVideo.addEventListener("transitionend", () => {
+    if (filmShown) plate.style.display = "none";
+  });
+
+  function enableVideoFallback() {
+    if (useVideoFallback || reducedMotion.matches || filmShown) return;
+    useVideoFallback = true;
+    filmVideo.src = FILM_URL;
+    filmVideo.load();
+    const showVideo = () => {
+      if (filmShown) return;
+      filmShown = true;
+      filmVideo.classList.add("ready");
+      if (getComputedStyle(filmVideo).transitionDuration === "0s") plate.style.display = "none";
+    };
+    filmVideo.addEventListener("loadeddata", showVideo, { once: true });
+    filmVideo.addEventListener("canplay", showVideo, { once: true });
+  }
 
   function ensureBitmap(i, curIdx) {
     if (i < 0 || i >= nFrames || !frames[i]) return;
@@ -1721,6 +1743,9 @@ footer.site-footer{
     const workerBlob = new Blob([workerSrc], { type: "application/javascript" });
     const workerUrl = URL.createObjectURL(workerBlob);
     const worker = new Worker(workerUrl);
+    const fallbackTimer = setTimeout(() => {
+      if (!frames.length && !filmShown) enableVideoFallback();
+    }, 5000);
     worker.onmessage = (e) => {
       const d = e.data;
       if (d.meta) {
@@ -1728,11 +1753,22 @@ footer.site-footer{
         fps = d.fps;
       } else if (d.blob !== undefined) {
         frames[d.i] = d.blob;
+        if (d.i === 0) ensureBitmap(0, 0);
+      } else if (d.error) {
+        clearTimeout(fallbackTimer);
+        enableVideoFallback();
       } else if (d.done) {
+        clearTimeout(fallbackTimer);
         URL.revokeObjectURL(workerUrl);
       }
     };
+    worker.onerror = () => {
+      clearTimeout(fallbackTimer);
+      enableVideoFallback();
+    };
     worker.postMessage({ url: FILM_URL });
+  } else if (!reducedMotion.matches) {
+    enableVideoFallback();
   }
 
   function placeSign(el, q, off, basePx, fadeIn, turn) {
@@ -1759,8 +1795,12 @@ footer.site-footer{
     const past = clamp((scrollY - maxHeroScroll) / 240);
     const heroFade = 1 - past;
 
-    /* Draw film frame (skip when scrolled past hero) */
-    if (nFrames > 0 && past < 1) {
+    /* Draw film frame or scrub <video> fallback (skip when scrolled past hero) */
+    if (useVideoFallback && past < 1) {
+      if (!filmVideo.seeking && filmVideo.readyState >= 2 && Math.abs(filmVideo.currentTime - filmTime) > .04) {
+        try { filmVideo.currentTime = filmTime; } catch {}
+      }
+    } else if (nFrames > 0 && past < 1) {
       const x = clamp(filmTime * fps, 0, nFrames - 1);
       const i0 = Math.floor(x);
       const i1 = Math.min(i0 + 1, nFrames - 1);
